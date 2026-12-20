@@ -32,12 +32,12 @@ def make_unique_key():
 def home():
     return jsonify({"status": "ok", "message": "DataEarning Backend is running!"})
 
+# Admin: Nayi unique keys generate karne ke liye
 @app.route("/admin/generate-key", methods=["POST"])
 def generate_key():
     data = request.get_json() or {}
     if data.get("admin_secret") != ADMIN_SECRET:
         return jsonify({"success": False, "message": "Wrong admin secret"}), 403
-
     count = min(int(data.get("count", 1)), 50)
     keys = load_json(KEYS_FILE)
     new_keys = []
@@ -45,73 +45,97 @@ def generate_key():
         k = make_unique_key()
         while k in keys:
             k = make_unique_key()
-        keys[k] = {"used": False, "used_by": None}
+        keys[k] = {"used": False, "used_by": None, "balance": 0, "withdrawals": [], "big_payments": []}
         new_keys.append(k)
-
     save_json(KEYS_FILE, keys)
     return jsonify({"success": True, "keys": new_keys})
 
+# Admin: Saari keys dekhne ke liye
 @app.route("/admin/keys", methods=["GET"])
 def list_keys():
     if request.args.get("admin_secret") != ADMIN_SECRET:
         return jsonify({"success": False, "message": "Wrong admin secret"}), 403
     return jsonify({"success": True, "keys": load_json(KEYS_FILE)})
 
-@app.route("/login", methods=["POST"])
-def login():
+# App route 1: /verify (Key verify & login)
+@app.route("/verify", methods=["POST"])
+def verify():
     data = request.get_json() or {}
-    phone = str(data.get("phone", "")).strip()
-    password = str(data.get("password", "")).strip()
-    key = str(data.get("key", "")).strip().upper()
-
-    if not phone or not password:
-        return jsonify({"success": False, "message": "Phone aur password zaroori hai"}), 400
-
-    db = load_json(DB_FILE)
-    if phone in db:
-        if db[phone]["password"] != password:
-            return jsonify({"success": False, "message": "Galat password"}), 401
-        return jsonify({
-            "success": True,
-            "message": "Login successful",
-            "balance": db[phone]["balance"],
-            "key": db[phone].get("key")
-        })
+    key = str(data.get("key") or data.get("license_key") or "").strip().upper()
+    device_id = str(data.get("device_id") or data.get("phone") or "default").strip()
 
     if not key:
-        return jsonify({"success": False, "message": "Naye account ke liye unique key zaroori hai"}), 400
+        return jsonify({"success": False, "ok": False, "message": "Key daalo"}), 400
 
     keys = load_json(KEYS_FILE)
     if key not in keys:
-        return jsonify({"success": False, "message": "Invalid key"}), 400
-    if keys[key]["used"]:
-        return jsonify({"success": False, "message": "Ye key pehle hi use ho chuki hai"}), 400
+        return jsonify({"success": False, "ok": False, "message": "Invalid key"}), 400
 
-    keys[key]["used"] = True
-    keys[key]["used_by"] = phone
+    info = keys[key]
+    if info.get("used") and info.get("used_by") not in (None, device_id):
+        return jsonify({"success": False, "ok": False, "message": "Ye key kisi aur device par use ho chuki hai"}), 403
+
+    info["used"] = True
+    info["used_by"] = device_id
     save_json(KEYS_FILE, keys)
+    return jsonify({
+        "success": True,
+        "ok": True,
+        "message": "Key verified!",
+        "key": key,
+        "balance": info.get("balance", 0),
+        "withdrawals": info.get("withdrawals", [])
+    })
 
-    db[phone] = {"password": password, "balance": 0, "key": key, "withdrawals": []}
-    save_json(DB_FILE, db)
-    return jsonify({"success": True, "message": "Account ban gaya", "balance": 0, "key": key})
+# App route 2: /status (User balance & history check)
+@app.route("/status", methods=["POST", "GET"])
+def status():
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or request.args.get("key") or "").strip().upper()
+    keys = load_json(KEYS_FILE)
+    if key and key in keys:
+        info = keys[key]
+        return jsonify({
+            "success": True,
+            "ok": True,
+            "balance": info.get("balance", 0),
+            "withdrawals": info.get("withdrawals", []),
+            "big_payments": info.get("big_payments", [])
+        })
+    return jsonify({"success": True, "ok": True, "balance": 0, "withdrawals": []})
 
+# App route 3: /withdraw
 @app.route("/withdraw", methods=["POST"])
 def withdraw():
     data = request.get_json() or {}
-    phone = str(data.get("phone", "")).strip()
-    upi = str(data.get("upi", "")).strip()
-    amount = float(data.get("amount", 0))
+    key = str(data.get("key") or data.get("license_key") or "").strip().upper()
+    upi = str(data.get("upi") or "").strip()
+    amount = float(data.get("amount") or 0)
 
-    db = load_json(DB_FILE)
-    if phone not in db:
-        return jsonify({"success": False, "message": "User nahi mila"}), 404
-    if amount <= 0 or amount > db[phone]["balance"]:
-        return jsonify({"success": False, "message": "Balance kam hai"}), 400
+    keys = load_json(KEYS_FILE)
+    if key not in keys:
+        return jsonify({"success": False, "ok": False, "message": "Invalid key"}), 404
+    if amount <= 0 or amount > keys[key].get("balance", 0):
+        return jsonify({"success": False, "ok": False, "message": "Balance kam hai"}), 400
 
-    db[phone]["balance"] -= amount
-    db[phone]["withdrawals"].append({"upi": upi, "amount": amount, "status": "pending"})
-    save_json(DB_FILE, db)
-    return jsonify({"success": True, "message": "Withdrawal request bhej di gayi", "balance": db[phone]["balance"]})
+    keys[key]["balance"] -= amount
+    keys[key].setdefault("withdrawals", []).append({"upi": upi, "amount": amount, "status": "pending"})
+    save_json(KEYS_FILE, keys)
+    return jsonify({"success": True, "ok": True, "message": "Withdrawal request bhej di gayi", "balance": keys[key]["balance"]})
+
+# App route 4: /submit-big-payment
+@app.route("/submit-big-payment", methods=["POST"])
+def submit_big_payment():
+    data = request.get_json() or {}
+    key = str(data.get("key") or data.get("license_key") or "").strip().upper()
+    utr = str(data.get("utr") or data.get("txn_id") or "").strip()
+    amount = float(data.get("amount") or 0)
+
+    keys = load_json(KEYS_FILE)
+    if key and key in keys:
+        keys[key].setdefault("big_payments", []).append({"utr": utr, "amount": amount, "status": "pending"})
+        save_json(KEYS_FILE, keys)
+    return jsonify({"success": True, "ok": True, "message": "Payment details submit ho gayi, verify hone par balance update hoga."})
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
